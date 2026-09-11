@@ -47,6 +47,9 @@ _PARAMETER_ATTRIBUTES_TO_PRESERVE = (
     "use_muon",
     "is_wide_residual_retention_parameter",
     "skip_backward_post_hook",
+    # Pipeline-duplicated weights (e.g. the MTP/output copy of the word embedding) are
+    # excluded from gradient statistics, as in MegatronOptimizer.
+    "shared",
 )
 
 
