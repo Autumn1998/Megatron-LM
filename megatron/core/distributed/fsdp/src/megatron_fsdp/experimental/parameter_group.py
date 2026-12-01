@@ -546,6 +546,13 @@ class FsdpParameterGroup:
                     keep_scale_addresses=self._retain_unsharded_storage,
                 )
 
+    def gathered_weight_planes(self) -> tuple[DBuffer, ...]:
+        """Gathered compute-weight buffers, every MXFP8 plane included; none if they alias shards."""
+        weight = self._unsharded_model_weight
+        if weight.is_alias_of(self.model_weight):
+            return ()
+        return (weight,) if isinstance(weight, DBuffer) else weight.planes
+
     def _allgather_model_weight(self, *, rowwise: bool = True, columnwise: bool = True) -> None:
         """Allocate the gather buffer and fill it from sharded compute weights.
 

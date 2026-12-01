@@ -313,6 +313,24 @@ def test_partial_cuda_graph_moe_matches_eager(
                         for layer in helper.flattened_callables
                         for group in layer.parameter_groups
                     }
+                    # Captured units alternate between two shared gathered-weight slots.
+                    storages = [
+                        {
+                            (group.dtype, group.requires_grad): (
+                                group.gathered_weight_planes()[0].local_buffer.untyped_storage()
+                            )
+                            for group in layer.parameter_groups
+                            if group.gathered_weight_planes()
+                        }
+                        for layer in helper.flattened_callables
+                    ]
+                    for later, later_storages in enumerate(storages):
+                        for earlier, earlier_storages in enumerate(storages[:later]):
+                            for key in later_storages.keys() & earlier_storages.keys():
+                                shared = later_storages[key].data_ptr() == (
+                                    earlier_storages[key].data_ptr()
+                                )
+                                assert shared == ((later - earlier) % 2 == 0)
                 elif graphs and recapture and step == 5:
                     helper.delete_cuda_graphs()
                     assert all(not layer.te_cuda_graphs for layer in helper.flattened_callables)

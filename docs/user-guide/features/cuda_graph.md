@@ -211,17 +211,23 @@ Actual overlap and step-time improvements depend on the workload and require GPU
 and separate timing measurements. This path does not enable dispatch/combine all-to-all
 overlap with graph computation.
 
-Captured units retain their gathered weight buffers, both MXFP8 planes and TE's padded
-scale copies included, until graph deletion to preserve device addresses. Reshard still
-clears readiness: the next unshard refreshes current weights in the same allocation before
-compute waits on its new readiness event. An FSDP unit nested in the captured part of a
-layer, such as an input norm that has its own unit for mHC recomputation, runs only inside
-the graph, so the layer gathers its weights before replay and FSDP prefetch skips it. This costs a full
-compute-weight copy for each captured FSDP unit
-on every rank, in addition to the configured training-state shards. GPT's unit is a whole
-TransformerLayer, including its eager MLP weights; HybridModel uses its existing separate
-attention and MLP/MoE layers. Routed-expert units outside capture retain their ordinary
-storage lifecycle. The integration adds no second parameter store.
+Captured graphs read gathered weights, both MXFP8 planes included, at fixed device
+addresses. Captured units therefore share their gathered-weight storage in two slots,
+alternating in execution order, until graph deletion: a unit gathers into its slot only
+after the previous occupant released it, so the gather is ordered after that unit's
+compute, and a prefetch into an occupied slot is skipped and repeated on demand. One unit's
+gather can still overlap the previous unit's graph. This costs the gathered weights of the
+two largest captured units on every rank, in addition to the configured training-state
+shards. TE's padded MXFP8 scale copies stay per unit and are refreshed in place. Reshard
+still clears readiness: the next unshard refreshes current weights in the same allocation
+before compute waits on its new readiness event.
+
+An FSDP unit nested in the captured part of a layer, such as an input norm that has its own
+unit for mHC recomputation, runs only inside the graph, so the layer gathers its weights
+before replay and FSDP prefetch skips it. GPT's unit is a whole TransformerLayer, including
+its eager MLP weights; HybridModel uses its existing separate attention and MLP/MoE layers.
+Routed-expert units outside capture retain their ordinary storage lifecycle. The integration
+adds no second parameter store.
 
 Delete graphs with `TECudaGraphHelper.delete_cuda_graphs()` before releasing retained
 weight storage. Recapture uses a new helper for the existing model and optimizer, after

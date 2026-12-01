@@ -2803,6 +2803,20 @@ def _fsdp_units_inside_graph(layer) -> tuple:
     return tuple(units)
 
 
+def _assign_fsdp_cuda_graph_weight_slots(fsdp_modules) -> list:
+    """Share gathered-weight storage between captured FSDP units, alternating two slots.
+
+    Captured units otherwise keep a full copy of their gathered weights each.
+    """
+    if not fsdp_modules:
+        return []
+    from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.module import (
+        assign_cuda_graph_weight_slots,
+    )
+
+    return assign_cuda_graph_weight_slots(fsdp_modules)
+
+
 class TECudaGraphHelper:
     """
     Helper class to capture CUDA Graphs using TE make_graphed_callables().
@@ -3656,9 +3670,13 @@ class TECudaGraphHelper:
                 else:
                     rng_context = nullcontext()
                 with ExitStack() as stack:
-                    for layer in fsdp_modules:
+                    for layer, weight_slot in zip(
+                        fsdp_modules, _assign_fsdp_cuda_graph_weight_slots(fsdp_modules)
+                    ):
                         stack.enter_context(
-                            layer.fsdp_cuda_graph_capture(_fsdp_units_inside_graph(layer))
+                            layer.fsdp_cuda_graph_capture(
+                                _fsdp_units_inside_graph(layer), weight_slot=weight_slot
+                            )
                         )
                     with (
                         rng_context,
