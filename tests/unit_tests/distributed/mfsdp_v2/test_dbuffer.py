@@ -31,11 +31,13 @@ def _row_atomic_layout(tensors, mesh, shard_layout, *, block_size=1):
 
 
 def _assert_layout_matches_shard_layout(layout, tensors, shard_layout) -> None:
-    """Padded layouts have equal segments; unpadded ones store exactly the data."""
+    """Padded layouts have equal segments; unpadded ones store the data at aligned offsets."""
     if shard_layout is ShardLayout.PADDED:
         assert layout.has_equal_shard_sizes
     else:
-        assert layout.size == sum(tensor.numel() for tensor in tensors)
+        alignment = layout_builder.UNPADDED_TENSOR_ALIGNMENT
+        assert all(offset % alignment == 0 for offset in layout.tensor_to_offset)
+        assert layout.size == layout.tensor_to_offset[-1] + tensors[-1].numel()
 
 
 def _same_tensors_on_all_ranks(device: torch.device) -> list[torch.Tensor]:
@@ -601,6 +603,40 @@ def test_partial_reduce_scatter_to_row_atomic_average(distributed_setup, shard_l
         torch.full((4,), scale_average * 10, dtype=torch.float32, device=distributed_setup.device),
     ]
     _assert_dbuffer_local_tensors_close(replicated_buffer, expected_tensors)
+
+
+def test_unequal_shards_use_one_equal_size_collective(distributed_setup, monkeypatch):
+    """Unpadded shards reduce-scatter and all-gather through one padded collective each.
+
+    The list forms of all_gather and reduce_scatter run one NCCL broadcast or reduce per peer.
+    """
+    if distributed_setup.world_size < 2:
+        pytest.skip("Unequal shards need at least two ranks.")
+    device, world_size = distributed_setup.device, distributed_setup.world_size
+    mesh = init_device_mesh(device.type, (world_size,))
+    rank_scale = float(distributed_setup.rank + 1)
+    tensors = [
+        torch.full((7, 3), rank_scale, dtype=torch.float32, device=device),
+        torch.full((2, 5), rank_scale * 10, dtype=torch.float32, device=device),
+        torch.full((7,), rank_scale * 100, dtype=torch.float32, device=device),
+    ]
+    layout = _row_atomic_layout(tensors, mesh, ShardLayout.UNPADDED)
+    assert not layout.has_equal_shard_sizes
+
+    def per_peer_collective(*_args, **_kwargs):
+        raise AssertionError("Unequal shards must not use per-peer collectives.")
+
+    monkeypatch.setattr(dist, "all_gather", per_peer_collective)
+    monkeypatch.setattr(dist, "reduce_scatter", per_peer_collective)
+    partial_buffer = DBuffer.distribute_tensors(tensors, mesh, [Partial()], layout=layout)
+
+    replicated_buffer = partial_buffer.reduce_scatter(0, RowAtomic()).allgather(0)
+
+    scale_sum = float(world_size * (world_size + 1) // 2)
+    expected = [torch.full_like(tensor, 1.0) * scale_sum for tensor in tensors]
+    expected[1] *= 10
+    expected[2] *= 100
+    _assert_dbuffer_local_tensors_close(replicated_buffer, expected)
 
 
 def test_partial_reduce_scatter_to_row_atomic_average_without_symm_mem_detector(
