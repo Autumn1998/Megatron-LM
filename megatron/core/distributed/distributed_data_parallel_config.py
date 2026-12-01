@@ -313,6 +313,13 @@ class DistributedDataParallelConfig:
     nccl_ub (symmetric memory).
     """
 
+    megatron_fsdp_min_sharded_unit_size: int = 0
+    """Megatron-FSDP v2 only. Dense FSDP units with fewer parameter elements than this keep
+    replicated compute weights (optim_grads instead of optim_grads_params), so they are never
+    all-gathered. A unit holding only a norm weight otherwise synchronizes its whole
+    data-parallel group for a few KiB on every unshard. 0 (default) shards every unit.
+    """
+
     megatron_fsdp_max_pool_double_buffer: bool = False
     """
     Builds a double buffer maxpool that can be recycled across asymmetric / hybrid
@@ -454,6 +461,10 @@ class DistributedDataParallelConfig:
                 raise ValueError("megatron_fsdp_max_inflight_reductions requires Megatron-FSDP v2.")
             if self.megatron_fsdp_max_inflight_reductions < 1:
                 raise ValueError("megatron_fsdp_max_inflight_reductions must be positive.")
+        if self.megatron_fsdp_min_sharded_unit_size and (
+            not self.use_megatron_fsdp or self.megatron_fsdp_version != 2
+        ):
+            raise ValueError("megatron_fsdp_min_sharded_unit_size requires Megatron-FSDP v2.")
 
         if self.nccl_ub and not is_torch_min_version("2.11.0a0"):
             if 'expandable_segments:True' in os.getenv('PYTORCH_CUDA_ALLOC_CONF', '').split(','):
