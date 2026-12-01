@@ -17,8 +17,8 @@
 # Postpone annotations so FsdpModule can refer to itself in method signatures.
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import ExitStack, contextmanager
 from typing import cast
 from weakref import ref
 
@@ -83,6 +83,8 @@ class FsdpModule:
         self._schedule_policy = schedule_policy
         self._fsdp_cuda_graph_capturing = False
         self._execution_hooks: list[tuple[str, int]] = []
+        # FSDP units that run only inside this unit's captured CUDA graphs.
+        self._cuda_graph_nested_units: tuple[FsdpModule, ...] = ()
         owned_parameters = _collect_owned_parameters(self)
         if grad_scale <= 0:
             raise ValueError(f"grad_scale must be positive, got {grad_scale}.")
@@ -238,51 +240,77 @@ class FsdpModule:
             yield from group.fsdp_parameters
 
     @contextmanager
-    def fsdp_cuda_graph_capture(self) -> Iterator[None]:
-        """Expose stable BF16 compute weights without capturing FSDP's execution hooks.
+    def fsdp_cuda_graph_capture(self, nested_units: Sequence[FsdpModule] = ()) -> Iterator[None]:
+        """Expose stable compute weights without capturing FSDP's execution hooks.
 
         Captured units retain their existing gathered buffers until graph deletion.
         Other units, including routed experts outside attention capture, keep their
         normal storage lifecycle. Replay runs the original FSDP hooks outside the graph.
+
+        Args:
+            nested_units: FSDP units inside this one that run only within its graphs, such
+                as a norm with its own unit for activation recomputation. They are captured
+                the same way. Their hooks cannot run on replay, so this unit's replay
+                gathers their weights and the execution order no longer expects them.
         """
         if self._fsdp_cuda_graph_capturing or self.phase is not Phase.RESTING:
             raise RuntimeError("FSDP CUDA graph capture requires an idle module.")
+        if self._cuda_graph_nested_units:
+            raise RuntimeError("Release this module's CUDA graph buffers before recapturing.")
         for group in self._parameter_groups:
-            if group.dtype != torch.bfloat16 or self.context.use_symmetric_memory:
-                raise ValueError("FSDP partial CUDA graphs require BF16 without symmetric memory.")
-        saved_hooks = {}
-        capture_error = None
-        self._fsdp_cuda_graph_capturing = True
-        try:
-            for group in self._parameter_groups:
-                group._retain_unsharded_storage = True
-            self.context.allgather_stream.wait_stream(self.context.current_stream())
-            self.unshard(Phase.FORWARD)
-            for name, hook_id in self._execution_hooks:
-                if name not in saved_hooks:
-                    saved_hooks[name] = getattr(self, name)
-                    setattr(self, name, saved_hooks[name].copy())
-                getattr(self, name).pop(hook_id, None)
-            yield
-        except BaseException as error:
-            capture_error = error
-            raise
-        finally:
-            for name, hooks in saved_hooks.items():
-                setattr(self, name, hooks)
-            self._fsdp_cuda_graph_capturing = False
-            # The graph owner releases retained storage after resetting failed graphs.
-            try:
-                self.reshard()
-            except BaseException as error:
-                if capture_error is None:
-                    raise
-                capture_error.add_note(
-                    f"FSDP CUDA graph capture-exit reshard also failed: {error!r}"
+            # MXFP8 weights (uint8 planes) are retained like unquantized weights; other
+            # quantized formats are not supported.
+            if (
+                group.dtype not in (torch.bfloat16, torch.float16, torch.float32, torch.uint8)
+                or self.context.use_symmetric_memory
+            ):
+                raise ValueError(
+                    "FSDP partial CUDA graphs require unquantized or MXFP8 weights without "
+                    "symmetric memory."
                 )
+        with ExitStack() as nested_captures:
+            for unit in nested_units:
+                nested_captures.enter_context(unit.fsdp_cuda_graph_capture())
+            saved_hooks = {}
+            capture_error = None
+            self._fsdp_cuda_graph_capturing = True
+            try:
+                for group in self._parameter_groups:
+                    group._retain_unsharded_storage = True
+                self.context.allgather_stream.wait_stream(self.context.current_stream())
+                # Gather every MXFP8 plane: the captured backward reads the columnwise ones.
+                self.unshard()
+                for name, hook_id in self._execution_hooks:
+                    if name not in saved_hooks:
+                        saved_hooks[name] = getattr(self, name)
+                        setattr(self, name, saved_hooks[name].copy())
+                    getattr(self, name).pop(hook_id, None)
+                yield
+            except BaseException as error:
+                capture_error = error
+                raise
+            finally:
+                for name, hooks in saved_hooks.items():
+                    setattr(self, name, hooks)
+                self._fsdp_cuda_graph_capturing = False
+                # The graph owner releases retained storage after resetting failed graphs.
+                try:
+                    self.reshard()
+                except BaseException as error:
+                    if capture_error is None:
+                        raise
+                    capture_error.add_note(
+                        f"FSDP CUDA graph capture-exit reshard also failed: {error!r}"
+                    )
+        self._cuda_graph_nested_units = tuple(nested_units)
+        self.context.exclude_from_execution_order(self._cuda_graph_nested_units)
 
     def release_cuda_graph_buffers(self) -> None:
         """Release captured compute-weight storage after the graphs have been deleted."""
+        nested_units, self._cuda_graph_nested_units = self._cuda_graph_nested_units, ()
+        self.context.include_in_execution_order(nested_units)
+        for unit in nested_units:
+            unit.release_cuda_graph_buffers()
         for group in self._parameter_groups:
             group._retain_unsharded_storage = False
         self.reshard()
@@ -291,6 +319,10 @@ class FsdpModule:
         """Keep normal module hooks around replay, including backward-pre hooks."""
         if self._fsdp_cuda_graph_capturing:
             return graph_func(*args, **kwargs)
+        # Units inside the graph run without their hooks. Their retained weights are
+        # refreshed once per optimizer step: finish_grad_sync() clears their readiness.
+        for unit in self._cuda_graph_nested_units:
+            unit.unshard()
         had_forward = "forward" in self.__dict__
         original_forward = self.forward
         self.forward = graph_func

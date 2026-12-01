@@ -538,7 +538,12 @@ class FsdpParameterGroup:
                 fsdp_parameter.unsharded.data = tensor_view
             else:
                 update_mxfp8_tensor(
-                    tensor_view, fsdp_parameter.unsharded, rowwise=rowwise, columnwise=columnwise
+                    tensor_view,
+                    fsdp_parameter.unsharded,
+                    rowwise=rowwise,
+                    columnwise=columnwise,
+                    # Captured CUDA graphs read the installed scales by address.
+                    keep_scale_addresses=self._retain_unsharded_storage,
                 )
 
     def _allgather_model_weight(self, *, rowwise: bool = True, columnwise: bool = True) -> None:
