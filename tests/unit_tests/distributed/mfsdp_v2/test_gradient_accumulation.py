@@ -375,3 +375,113 @@ def test_local_accumulation_scaling_matches_reference(distributed_setup, grad_co
 
     actual = model.weight.grad.to_local().reshape(8, 4096)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("capture", [False, True], ids=["eager", "graph"])
+def test_rs_input_prefetch_matches_reference(distributed_setup, monkeypatch, capture):
+    """Prefetch nested owners in reduction order and preserve training results on replay."""
+    setup = distributed_setup
+    if setup.device.type != "cuda" or setup.world_size < 2:
+        pytest.skip("Requires at least two CUDA ranks.")
+
+    def make_model():
+        return nn.Sequential(
+            *(
+                nn.Sequential(nn.Linear(8, 8, bias=False), nn.Linear(8, 8, bias=False))
+                for _ in range(2)
+            )
+        ).to(setup.device)
+
+    torch.manual_seed(73)
+    model = make_model()
+    reference = make_model()
+    reference.load_state_dict(model.state_dict())
+    mesh = init_device_mesh(setup.device.type, (setup.world_size,))
+    context = FsdpContext(device=setup.device, runtime_policy=RuntimePolicy(rs_prefetch_window=2))
+    with fully_shard_context(context):
+        for block in model:
+            fully_shard(block[1], mesh=mesh, placements=_default_placements())
+            fully_shard(block, mesh=mesh, placements=_default_placements())
+        fully_shard(model, mesh=mesh, placements=_default_placements())
+
+    # Each child enters backward after its parent, but its gradients become ready first.
+    group_names = {}
+    for index, block in enumerate(model):
+        group_names[block[1].parameter_groups[0]] = f"child{index}"
+        group_names[block.parameter_groups[0]] = f"parent{index}"
+    events = []
+    allocate = FsdpParameterGroup.allocate_partial_grad_buffer
+    reduce = FsdpParameterGroup.reduce_inner_gradients
+
+    def record_allocate(group):
+        assert torch.cuda.current_stream(setup.device) == context.inner_reduction_stream
+        events.append(("allocate", group_names[group]))
+        return allocate(group)
+
+    def record_reduce(group, partial_grad):
+        assert torch.cuda.current_stream(setup.device) == context.inner_reduction_stream
+        events.append(("reduce", group_names[group]))
+        return reduce(group, partial_grad)
+
+    monkeypatch.setattr(FsdpParameterGroup, "allocate_partial_grad_buffer", record_allocate)
+    monkeypatch.setattr(FsdpParameterGroup, "reduce_inner_gradients", record_reduce)
+    expected_events = [
+        ("allocate", "child1"),
+        ("allocate", "parent1"),
+        ("reduce", "child1"),
+        ("allocate", "child0"),
+        ("reduce", "parent1"),
+        ("allocate", "parent0"),
+        ("reduce", "child0"),
+        ("reduce", "parent0"),
+    ]
+
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
+    fully_shard_optimizer(optimizer)
+    reference_optimizer = torch.optim.SGD(reference.parameters(), lr=0.01)
+    generator = torch.Generator(device=setup.device).manual_seed(5678 + setup.rank)
+    inputs = torch.randn(4, 8, device=setup.device, generator=generator)
+    main_stream = torch.cuda.current_stream(setup.device)
+    stream = torch.cuda.Stream(device=setup.device)
+
+    def train_step():
+        optimizer.zero_grad(set_to_none=False)
+        loss = model(inputs).square().mean()
+        loss.backward()
+        optimizer.step()
+        return loss.detach()
+
+    def check_step(actual_loss):
+        main_stream.wait_stream(stream)
+        reference_optimizer.zero_grad(set_to_none=False)
+        loss = reference(inputs).square().mean()
+        loss.backward()
+        for parameter in reference.parameters():
+            dist.all_reduce(parameter.grad, op=dist.ReduceOp.AVG, group=mesh.get_group())
+        reference_optimizer.step()
+        torch.testing.assert_close(actual_loss, loss.detach())
+        for actual, expected in zip(model.parameters(), reference.parameters(), strict=True):
+            torch.testing.assert_close(actual.grad.full_tensor(), expected.grad)
+            torch.testing.assert_close(actual.detach().full_tensor(), expected.detach())
+
+    for expected in (None, expected_events):
+        events.clear()
+        stream.wait_stream(main_stream)
+        with torch.cuda.stream(stream):
+            loss = train_step()
+        if expected is not None:
+            assert events == expected
+        check_step(loss)
+
+    if capture:
+        events.clear()
+        stream.wait_stream(main_stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            loss = train_step()
+        assert events == expected_events
+        for _ in range(2):
+            stream.wait_stream(main_stream)
+            with torch.cuda.stream(stream):
+                graph.replay()
+            check_step(loss)

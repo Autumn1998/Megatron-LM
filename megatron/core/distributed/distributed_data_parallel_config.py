@@ -316,6 +316,9 @@ class DistributedDataParallelConfig:
     Only effective with ``outer_dp_sharding_strategy='optim'``.
     """
 
+    fsdp_rs_prefetch_window: int = 0
+    """Number of Megatron-FSDP v2 RS inputs to prepare ahead. Zero disables prefetch."""
+
     @property
     def param_sync_via_bucket_group(self) -> bool:
         """Whether DP parameter synchronization is dispatched through DDP bucket groups.
@@ -430,6 +433,13 @@ class DistributedDataParallelConfig:
                 raise ValueError("overlap_outer_communication requires Megatron-FSDP.")
             if self.megatron_fsdp_version != 2:
                 raise ValueError("overlap_outer_communication requires Megatron-FSDP v2.")
+
+        if self.fsdp_rs_prefetch_window < 0:
+            raise ValueError("fsdp_rs_prefetch_window must be nonnegative.")
+        if self.fsdp_rs_prefetch_window and not (
+            self.use_megatron_fsdp and self.megatron_fsdp_version == 2
+        ):
+            raise ValueError("fsdp_rs_prefetch_window requires Megatron-FSDP v2.")
 
         if self.nccl_ub and not is_torch_min_version("2.11.0a0"):
             if 'expandable_segments:True' in os.getenv('PYTORCH_CUDA_ALLOC_CONF', '').split(','):

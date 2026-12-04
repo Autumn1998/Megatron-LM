@@ -660,7 +660,7 @@ class FsdpModule:
             context.execution_order.append(ExecutionEvent(cast(nn.Module, self), Phase.BACKWARD))
         if self.is_root():
             context.register_post_backward_hook()
-            context.pre_backward()
+            context.pre_backward(cast(nn.Module, self))
 
         self.unshard(Phase.BACKWARD, prefetch=not context.is_recording_execution_order)
 
@@ -723,18 +723,29 @@ class FsdpModule:
     def _reduce_inner_gradients(self, group: FsdpParameterGroup) -> None:
         """Pack on compute and enqueue reduction on the inner reduction stream.
 
-        Allocate the packing buffer on the inner stream. On return, that stream
-        contains the queued reduction and accumulation into main_grad.
+        Prepare and release the input on the inner reduction stream. A prefetched
+        input only needs its own readiness event before the compute stream writes it.
         """
-        current_stream = self.context.current_stream()
-        inner_reduction_stream = self.context.inner_reduction_stream
-        with torch.cuda.stream(inner_reduction_stream):
-            partial_grad = group.allocate_partial_grad_buffer()
-        current_stream.wait_stream(inner_reduction_stream)
+        context = self.context
+        current_stream = context.current_stream()
+        inner_reduction_stream = context.inner_reduction_stream
+        prefetch = context.rs_prefetch
+        prepared = None if prefetch is None else prefetch.take(group)
+        if prepared is None:
+            with torch.cuda.stream(inner_reduction_stream):
+                partial_grad = group.allocate_partial_grad_buffer()
+            current_stream.wait_stream(inner_reduction_stream)
+        else:
+            partial_grad, ready = prepared
+            del prepared
+            current_stream.wait_event(ready)
         group.copy_gradients_to_partial_buffer(partial_grad)
         inner_reduction_stream.wait_stream(current_stream)
         with torch.cuda.stream(inner_reduction_stream):
             group.reduce_inner_gradients(partial_grad)
+            del partial_grad
+        if prefetch is not None:
+            prefetch.replenish()
 
     @property
     def parameter_groups(self) -> tuple[FsdpParameterGroup, ...]:

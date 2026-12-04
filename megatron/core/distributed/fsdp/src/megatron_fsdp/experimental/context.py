@@ -24,6 +24,7 @@ from torch import nn
 
 from .execution_order import ExecutionEvent, ExecutionOrder
 from .phase import Phase
+from .rs_prefetch import ReduceScatterPrefetch
 from .runtime_policy import PrefetchOrder, RuntimePolicy
 
 
@@ -131,6 +132,11 @@ class FsdpContext:
         # Outer all-gather separation is not implemented yet; the outer option
         # currently affects only reduction.
         self.inner_reduction_stream = torch.cuda.Stream(device)
+        self.rs_prefetch = (
+            ReduceScatterPrefetch(runtime_policy.rs_prefetch_window, self.inner_reduction_stream)
+            if runtime_policy.rs_prefetch_window
+            else None
+        )
         self.allgather_stream = (
             torch.cuda.Stream(device)
             if overlap_allgather_reduction
@@ -288,7 +294,7 @@ class FsdpContext:
         if self.outer_reduction_stream is not self.inner_reduction_stream:
             self.current_stream().wait_stream(self.outer_reduction_stream)
 
-    def pre_backward(self) -> None:
+    def pre_backward(self, root: nn.Module | None = None) -> None:
         """Fork the reduce-scatter stream into any active CUDA-graph capture.
 
         A stream joins a capture only via a wait_stream edge; without it, the first
@@ -296,10 +302,14 @@ class FsdpContext:
         reduction stream needs no fork: it joins via its wait on the reduce-scatter stream.
         """
         self.inner_reduction_stream.wait_stream(self.current_stream())
+        if root is not None and self.rs_prefetch is not None:
+            self.rs_prefetch.begin(root)
 
     def post_backward(self) -> None:
         """Finish backward cleanup and synchronize gradients when finalization is enabled."""
         self._run_delayed_post_backward_callbacks()
+        if self.rs_prefetch is not None:
+            self.rs_prefetch.finish()
         self._recording_execution_order = False
         # Standalone training can call optimizer.step() immediately after backward.
         # Wait for reductions on the last microbatch; earlier microbatches keep
