@@ -3566,6 +3566,10 @@ def _add_experimental_args(parser):
     group.add_argument("--megatron-fsdp-min-sharded-unit-size", type=int, default=0,
                        help="Megatron-FSDP v2 only. Dense FSDP units with fewer parameter elements "
                        "keep replicated compute weights and are never all-gathered.")
+    group.add_argument("--megatron-fsdp-offload-optimizer-state", action="store_true",
+                       help="Megatron-FSDP v2 only. Keep the main weights and the optimizer state "
+                       "in pinned host memory between optimizer steps; they are copied to the GPU "
+                       "for each step.")
     group.add_argument(
             '--megatron-fsdp-enable-fine-grained-param-gather',
             action='store_true',
