@@ -163,6 +163,7 @@ def test_shared_context_across_virtual_pipeline_chunks(distributed_setup, proces
                         parameter.grad, torch.full_like(parameter.grad, 4), rtol=0, atol=0
                     )
 
+
 @pytest.mark.parametrize("process_group_collection", [2], indirect=True)
 @pytest.mark.skipif(Utils.world_size < 2, reason="Requires two pipeline stages.")
 def test_training_reduces_pipeline_gradients(

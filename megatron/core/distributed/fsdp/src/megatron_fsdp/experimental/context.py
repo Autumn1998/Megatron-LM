@@ -20,8 +20,6 @@ from contextlib import contextmanager
 from typing import Any
 from weakref import WeakKeyDictionary
 
-from typing import Any
-
 import torch
 from torch import nn
 
@@ -138,8 +136,10 @@ class FsdpContext:
         self.inner_reduction_stream = torch.cuda.Stream(device)
         self._inner_reduction_streams: dict[tuple, torch.cuda.Stream] = {}
         self.rs_prefetch = (
-            ReduceScatterPrefetch(runtime_policy.rs_prefetch_window,
-                lambda group: self.inner_reduction_stream_for(group.mesh),)
+            ReduceScatterPrefetch(
+                runtime_policy.rs_prefetch_window,
+                lambda group: self.inner_reduction_stream_for(group.mesh),
+            )
             if runtime_policy.rs_prefetch_window
             else None
         )

@@ -1032,4 +1032,3 @@ def test_external_weight_gradients_match_autograd(distributed_setup, direct):
         )
     assert into_input and all(flag == direct for flag in into_input)
     assert not group._external_wgrads and not group._direct_wgrad_parameters
-

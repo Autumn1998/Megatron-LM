@@ -115,6 +115,7 @@ def _acquire_partial_grad_by_ref(module_ref, group_ref):
     """Call FsdpModule._acquire_partial_grad through weak references."""
     return module_ref()._acquire_partial_grad(group_ref())
 
+
 class FsdpModule:
     """Mixin attached to modules managed by the minimal FSDP path."""
 

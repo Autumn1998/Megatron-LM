@@ -245,4 +245,3 @@ def test_muon_scatters_bf16_updates_only_when_exact(
     reference_losses = _train(reference, (reference_optimizer, reference_other), inputs)
     losses = _train(model, (optimizer, other), inputs)
     torch.testing.assert_close(losses, reference_losses, atol=0, rtol=0)
-
