@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING
 from weakref import ReferenceType, WeakKeyDictionary, ref
 
@@ -33,9 +33,13 @@ if TYPE_CHECKING:
 class ReduceScatterPrefetch:
     """Replay a bounded window of the gradient reduction order for each backward root."""
 
-    def __init__(self, window: int, stream: torch.cuda.Stream) -> None:
+    def __init__(
+        self, window: int, stream_for: Callable[[FsdpParameterGroup], torch.cuda.Stream]
+    ) -> None:
         self.window = window
-        self.stream = stream
+        # Each input is prepared on its group's reduction stream, so it waits only for the
+        # reductions queued on that stream.
+        self.stream_for = stream_for
         self._orders: WeakKeyDictionary[nn.Module, list[ReferenceType[FsdpParameterGroup]]] = (
             WeakKeyDictionary()
         )
@@ -76,16 +80,17 @@ class ReduceScatterPrefetch:
         """Prepare new inputs after submitting the previous reduction."""
         if self._remaining is None:
             return
-        with torch.cuda.stream(self.stream):
-            while len(self._pending) < self.window:
-                group_ref = next(self._remaining, None)
-                if group_ref is None:
-                    self._remaining = None
-                    break
-                group = group_ref()
-                if group is not None:
+        while len(self._pending) < self.window:
+            group_ref = next(self._remaining, None)
+            if group_ref is None:
+                self._remaining = None
+                break
+            group = group_ref()
+            if group is not None:
+                stream = self.stream_for(group)
+                with torch.cuda.stream(stream):
                     buffer = group.allocate_partial_grad_buffer()
-                    self._pending.append((group_ref, buffer, self.stream.record_event()))
+                    self._pending.append((group_ref, buffer, stream.record_event()))
 
     def finish(self) -> None:
         """Save the warmup order and discard inputs for groups that never ran."""
@@ -98,6 +103,4 @@ class ReduceScatterPrefetch:
 
     def _discard_pending(self) -> None:
         self._remaining = None
-        if self._pending:
-            with torch.cuda.stream(self.stream):
-                self._pending.clear()
+        self._pending.clear()

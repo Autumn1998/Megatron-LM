@@ -1,4 +1,4 @@
-# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -120,6 +120,7 @@ class FsdpModule:
 
     _parameter_groups: tuple[FsdpParameterGroup, ...]
     _context: FsdpContext
+    _inner_reduction_stream: torch.cuda.Stream
     _trainable_parameter_countdown: Countdown
     _num_trainable_parameters: int
     _schedule_policy: SchedulePolicy
@@ -149,6 +150,7 @@ class FsdpModule:
                 See ``fully_shard``.
         """
         self._context = context
+        self._inner_reduction_stream = context.inner_reduction_stream_for(mesh)
         self._phase = Phase.RESTING
         self._schedule_policy = schedule_policy
         self._fsdp_cuda_graph_capturing = False
@@ -743,11 +745,11 @@ class FsdpModule:
         """
         with self._nvtx_range("reduce_gradients"):
             context = self.context
-            inner_reduction_stream = context.inner_reduction_stream
 
             for group in self._parameter_groups:
                 if not group.requires_grad:
                     continue
+                inner_reduction_stream = context.inner_reduction_stream_for(group.mesh)
 
                 if group.requires_inner_reduction:
                     self._reduce_inner_gradients(group)
@@ -775,7 +777,9 @@ class FsdpModule:
             fsdp_parameter.unsharded.grad = None
         # Preserve the existing completion dependency for outer reduction and
         # finish_grad_sync(), without making compute wait for earlier collectives.
-        self.context.inner_reduction_stream.wait_stream(self.context.current_stream())
+        self.context.inner_reduction_stream_for(group.mesh).wait_stream(
+            self.context.current_stream()
+        )
 
     def _reduce_inner_gradients(self, group: FsdpParameterGroup) -> None:
         """Pack on compute and enqueue reduction on the inner reduction stream.
@@ -786,7 +790,7 @@ class FsdpModule:
         context = self.context
         prefetch = context.rs_prefetch
         current_stream = self.context.current_stream()
-        inner_reduction_stream = self.context.inner_reduction_stream
+        inner_reduction_stream = self.context.inner_reduction_stream_for(group.mesh)
         # External weight gradients (MoK) may already have been written into this input.
         partial_grad = group.take_direct_partial_grad()
         if partial_grad is None:
@@ -809,7 +813,7 @@ class FsdpModule:
         prepared = None if prefetch is None else prefetch.take(group)
         if prepared is not None:
             return prepared
-        inner_reduction_stream = self.context.inner_reduction_stream
+        inner_reduction_stream = self.context.inner_reduction_stream_for(group.mesh)
         with torch.cuda.stream(inner_reduction_stream):
             partial_grad = group.allocate_partial_grad_buffer()
             ready = inner_reduction_stream.record_event()
