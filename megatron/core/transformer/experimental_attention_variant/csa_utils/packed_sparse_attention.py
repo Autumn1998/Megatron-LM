@@ -112,6 +112,18 @@ def _validate_kv_reconstruction_parts(
         )
 
 
+def _save_physical_topk(indices: Tensor, kv_rows: int, *, compact: bool) -> Tensor:
+    """Use narrow storage only after invalid physical rows have been clamped."""
+    if compact and indices.dtype == torch.int32 and 0 < kv_rows <= 65536:
+        return indices.to(torch.uint16)
+    return indices
+
+
+def _restore_physical_topk(indices: Tensor) -> Tensor:
+    """Restore cuDNN's physical-index type before sparse-attention backward."""
+    return indices.to(torch.int32) if indices.dtype == torch.uint16 else indices
+
+
 class CSASparseAttnFunc(torch.autograd.Function):
     """Sparse attention fwd + bwd on flat tensors.
 
@@ -132,6 +144,7 @@ class CSASparseAttnFunc(torch.autograd.Function):
         kv_reconstruction_parts: Tuple[Tensor, Tensor, Tensor] | None = None,
         q_padding_mask: Tensor | None = None,
         out_rope: Optional[OutputRopeParams] = None,
+        compact_saved_indices: bool = False,
     ) -> Tuple[Tensor, Tensor, Optional[Tensor]]:
         """Run FlashMLA sparse-attention forward and save tensors for backward."""
         topk_idxs = torch.nn.functional.pad(
@@ -149,6 +162,7 @@ class CSASparseAttnFunc(torch.autograd.Function):
 
         if topk_length is not None:
             topk_idxs = topk_idxs.clamp_min(0)
+            topk_idxs = _save_physical_topk(topk_idxs, kv.shape[0], compact=compact_saved_indices)
             topk_length = topk_length.clone()
             if q_padding_mask is not None:
                 topk_length.masked_fill_(q_padding_mask, 1)
@@ -192,11 +206,13 @@ class CSASparseAttnFunc(torch.autograd.Function):
             dO,
             lse,
             attn_sink,
-            topk_idxs,
+            _restore_physical_topk(topk_idxs),
             softmax_scale=ctx.softmax_scale,
             topk_length=ctx.topk_length,
         )
-        return (dq, dkv, d_sink, None, None, None, None, None, None, None)[: ctx.num_forward_inputs]
+        return (dq, dkv, d_sink, None, None, None, None, None, None, None, None)[
+            : ctx.num_forward_inputs
+        ]
 
 
 def csa_sparse_attn(
@@ -209,6 +225,7 @@ def csa_sparse_attn(
     kv_reconstruction_parts=None,
     q_padding_mask=None,
     out_rope=None,
+    compact_saved_indices=False,
 ):
     """Run fused attention for flat packed Q/KV and physical indices."""
     if query.ndim != 3 or kv.ndim != 2:
@@ -228,6 +245,7 @@ def csa_sparse_attn(
         kv_reconstruction_parts,
         q_padding_mask,
         out_rope,
+        compact_saved_indices,
     )
     return out.flatten(1)
 
@@ -316,6 +334,7 @@ class FusedCSAIndexerSparseAttnFromTopkFunc(torch.autograd.Function):
         logical_window_width: int,
         kv_reconstruction_parts: Tuple[Tensor, Tensor, Tensor] | None,
         out_rope: Optional[OutputRopeParams] = None,
+        compact_saved_indices: bool = False,
     ) -> Tuple[Tensor, Tensor]:
         """Run packed attention with positive indexer loss and deferred CP reductions."""
         if loss_coeff <= 0:
@@ -344,6 +363,7 @@ class FusedCSAIndexerSparseAttnFromTopkFunc(torch.autograd.Function):
             indexer_topk=0,
         )
         topk_idxs.clamp_min_(0)
+        topk_idxs = _save_physical_topk(topk_idxs, kv_full.shape[0], compact=compact_saved_indices)
         if q_padding_mask is not None:
             # Keep padded sink-only rows out of cuDNN DSA's zero-tile path.
             # Backward masks their dO and LSE before using this placeholder.
@@ -620,7 +640,7 @@ class FusedCSAIndexerSparseAttnFromTopkFunc(torch.autograd.Function):
             dO_flat,
             lse,
             attn_sink,
-            topk_idxs,
+            _restore_physical_topk(topk_idxs),
             softmax_scale=ctx.softmax_scale,
             topk_length=topk_length,
         )
@@ -692,6 +712,7 @@ class FusedCSAIndexerSparseAttnFromTopkFunc(torch.autograd.Function):
             None,
             grad_local_k_indexer,
             grad_local_compressed_kv,
+            None,
             None,
             None,
             None,
