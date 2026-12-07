@@ -144,7 +144,7 @@ class FsdpContext:
             else None
         )
         self.allgather_stream = (
-            torch.cuda.Stream(device)
+            torch.cuda.Stream(device, priority=-1)
             if overlap_allgather_reduction
             else self.inner_reduction_stream
         )
@@ -254,7 +254,7 @@ class FsdpContext:
             stream = (
                 self.allgather_stream
                 if not self._allgather_streams
-                else torch.cuda.Stream(self.allgather_stream.device)
+                else torch.cuda.Stream(self.allgather_stream.device, priority=-1)
             )
             self._allgather_streams[key] = stream
         return stream

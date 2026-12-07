@@ -824,16 +824,16 @@ class FsdpParameterGroup:
         else:
             reduced_grad = partial_grad.redistribute(self.main_grad.placements)
 
-        # Scale this backward's contribution before accumulating it so repeated
-        # backwards do not repeatedly scale the running total.
-        if self.grad_scale != 1:
-            reduced_grad.local_buffer.mul_(self.grad_scale)
-
         if reduced_grad is not self.main_grad:
             if has_sharded_grads:
-                self.main_grad.local_buffer.add_(reduced_grad.local_buffer)
+                # Fuse scale and accumulate into one memory pass over main_grad.
+                self.main_grad.local_buffer.add_(reduced_grad.local_buffer, alpha=self.grad_scale)
             else:
+                if self.grad_scale != 1:
+                    reduced_grad.local_buffer.mul_(self.grad_scale)
                 self.main_grad.local_buffer.copy_(reduced_grad.local_buffer)
+        elif self.grad_scale != 1:
+            reduced_grad.local_buffer.mul_(self.grad_scale)
 
         if needs_install:
             self._install_sharded_grads(self.main_grad)
