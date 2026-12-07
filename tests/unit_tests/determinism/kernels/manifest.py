@@ -1180,13 +1180,17 @@ KERNELS: Tuple[KernelEntry, ...] = (
     ),
     KernelEntry(
         name="mfsdp_muon_dispatch",
-        sources=("megatron/core/distributed/fsdp/src/megatron_fsdp/experimental/muon.py",),
+        sources=(
+            "megatron/core/distributed/fsdp/src/megatron_fsdp/experimental/muon.py",
+            "megatron/core/optimizer/emerging_optimizers.py",
+        ),
         tests=("tests/unit_tests/distributed/mfsdp_v2/test_muon.py",),
         kind="dispatch",
         notes="FsdpMuon calls Emerging Optimizers Muon on matrices gathered to their owners. "
         "test_muon_matches_reference checks weights, momentum, and forward outputs bitwise "
         "against unsharded Muon across multiple steps, including an optimizer-state reload. "
-        "Tests exercise the default GEMM path with FP32 and BF16 model weights.",
+        "Tests exercise the default GEMM path with FP32 and BF16 model weights, instance hooks, "
+        "and first-use SYRK with the tensor-parallel backend as the reference.",
     ),
     KernelEntry(
         name="csa_deterministic_attention_and_indexer",
@@ -1197,6 +1201,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
         tests=(
             "tests/unit_tests/transformer/experimental_attention_variant/test_csa_deterministic_indexer.py",
             "tests/unit_tests/transformer/experimental_attention_variant/test_csa_fused_sparse_attention.py",
+            "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_packed_cp.py",
         ),
         kind="dispatch",
         notes="Stable TopK and fixed-order sparse indexer dK/dW, with batch-local reference/replay; "
