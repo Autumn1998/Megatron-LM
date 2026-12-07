@@ -753,18 +753,32 @@ class _UnevenAllGatherPlan:
         for tensor in (self.send, self.staging):
             tensor.untyped_storage().resize_(0)
 
-    def run(self, local_buffer: torch.Tensor, group: dist.ProcessGroup) -> None:
-        """Gather ``local_buffer`` from every peer into the destination chunks."""
+    def prepare(self, local_buffer: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Allocate staging buffers and pack ``local_buffer`` for an equal-size all-gather."""
         if self.width == 0:
-            return
+            return None
         for tensor in (self.send, self.staging):
             tensor.untyped_storage().resize_(tensor.numel() * tensor.element_size())
         self.send[: local_buffer.numel()].copy_(local_buffer)
-        dist.all_gather_into_tensor(self.staging, self.send, group=group)
+        return self.staging, self.send
+
+    def finish(self) -> None:
+        """Unpack gathered staging chunks into destinations and release temporary storage."""
+        if self.width == 0:
+            return
         torch._foreach_copy_(self.destinations, self.sources)
         # Like dropping temporaries: the caching allocator keeps the memory until the
         # collective that recorded these buffers on its stream completes.
         self._release()
+
+    def run(self, local_buffer: torch.Tensor, group: dist.ProcessGroup) -> None:
+        """Gather ``local_buffer`` from every peer into the destination chunks."""
+        prepared = self.prepare(local_buffer)
+        if prepared is None:
+            return
+        staging, send = prepared
+        dist.all_gather_into_tensor(staging, send, group=group)
+        self.finish()
 
 
 def _uneven_reduce_scatter(

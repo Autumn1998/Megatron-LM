@@ -170,12 +170,21 @@ def test_update_mxfp8_tensor_refreshes_padded_scales_in_place(
     gathered_scales = (tensor_view._rowwise_scale_inv, tensor_view._columnwise_scale_inv)
     assert all(a.data_ptr() != b.data_ptr() for a, b in zip(installed, gathered_scales))
 
+    for padded, compact in zip(installed, gathered_scales):
+        rows, cols = compact.shape
+        padded[rows:, :].fill_(127)
+        padded[:rows, cols:].fill_(127)
+
     main_weight.local_buffer.normal_()
     quantized.quantize_(main_weight)
     tensor_view = quantized.redistribute([Replicate()]).get_tensor_view(0)
     update_mxfp8_tensor(tensor_view, compute_tensor, keep_scale_addresses=keep_scale_addresses)
     scales = (compute_tensor._rowwise_scale_inv, compute_tensor._columnwise_scale_inv)
     assert all((scale is old) == keep_scale_addresses for scale, old in zip(scales, installed))
+    for padded, compact in zip(scales, gathered_scales):
+        rows, cols = compact.shape
+        assert not padded[rows:, :].count_nonzero()
+        assert not padded[:rows, cols:].count_nonzero()
     reference = quantizer(main_weight.redistribute([Replicate()]).get_tensor_view(0))
     for layout, inner_dim in (("TN", 64), ("NN", 32)):
         activation = quantizer(torch.randn((64, inner_dim), device=device))
