@@ -16,7 +16,7 @@ from ..distributed.fsdp.src.megatron_fsdp.experimental.parameter_group import (
     sync_model_weights_from_main_weights,
 )
 from ..transformer.fsdp_dtensor_checkpoint import get_global_unique_param_name
-from ..transformer.module import MegatronModule
+from ..transformer.module import MegatronModule, param_is_not_shared
 from ..utils import is_te_min_version
 from .grad_scaler import MegatronGradScaler
 from .optimizer import MixedPrecisionOptimizer
@@ -96,7 +96,12 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
         # training step, after any checkpoint load) until the end of the step's backward. The
         # first update waits for the copies back, so they overlap the gradient norm and clipping.
         self._host_offload = (
-            OptimizerStateHostOffload(optimizer)
+            OptimizerStateHostOffload(
+                optimizer,
+                resident_storage_threshold_bytes=(
+                    self.ddp_config.megatron_fsdp_optimizer_resident_storage_bytes
+                ),
+            )
             if self.ddp_config.megatron_fsdp_offload_optimizer_state and optimizer is not None
             else None
         )
@@ -367,6 +372,8 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
             (), dtype=torch.float32, device=torch.cuda.current_device()
         )
         for parameter in parameters:
+            if not param_is_not_shared(parameter):
+                continue
             # MFSDP v2 reduces into parameter.grad; it never populates decoupled_grad,
             # which is a v1 param-and-grad-buffer concept.
             grad = parameter.grad
@@ -396,6 +403,8 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
         """
         total_zeros = torch.zeros((), dtype=torch.float32, device=torch.cuda.current_device())
         for parameter in self.get_parameters():
+            if not param_is_not_shared(parameter):
+                continue
             grad = parameter.grad
             if grad is None:
                 continue
